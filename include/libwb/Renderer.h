@@ -107,10 +107,8 @@ namespace wb {
         void DestroyContext();
 
         void MakeCurrent();
-#if defined(__APPLE__)
         void CreateFramebuffer();
         void DestroyFramebuffer();
-#endif
 
         int m_width;
         int m_height;
