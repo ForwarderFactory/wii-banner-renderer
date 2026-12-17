@@ -235,8 +235,8 @@ if (WB_BUILD_PLAYER)
 
     target_link_libraries(wbp PRIVATE
             wb::wb
-            SDL3::SDL3
             SDL3_mixer::SDL3_mixer
+            SDL3::SDL3
     )
 
     install(TARGETS wbp
