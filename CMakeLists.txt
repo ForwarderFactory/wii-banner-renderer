@@ -192,6 +192,12 @@ endif()
 if (WB_BUILD_PLAYER)
     add_executable(wbp src/player/Main.cpp)
 
+    if(MSVC)
+        target_link_options(wbp PRIVATE /ENTRY:mainCRTStartup)
+    endif()
+
+    set_target_properties(wbp PROPERTIES WIN32_EXECUTABLE ON)
+
     target_include_directories(wbp PRIVATE include/player)
 
     include(FetchContent)
