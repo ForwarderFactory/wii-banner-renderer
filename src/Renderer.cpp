@@ -58,7 +58,7 @@ distribution.
 #include "stb_image_write.h"
 
 namespace wb {
-#ifndef GL_MACOS
+#ifdef GL_LINUX
     Renderer::Renderer(int width, int height)
         :
         m_width(width),
@@ -170,7 +170,8 @@ namespace wb {
         m_hdc = nullptr;
         m_hwnd = nullptr;
     }
-#elifdef GL_MACOS
+#endif
+#ifndef GL_LINUX
     void Renderer::CreateFramebuffer() {
         if (!WGX_CreateOffscreenTarget(m_width, m_height))
             throw std::runtime_error("Framebuffer incomplete");
@@ -180,6 +181,8 @@ namespace wb {
     {
         WGX_DestroyOffscreenTarget();
     }
+#endif
+#ifdef GL_MACOS
 
     void Renderer::CreateContext()
     {
