@@ -520,7 +520,7 @@ int main(int argc, char** argv) {
             std::cerr << "MIX_CreateMixerDevice failed: " << SDL_GetError() << " (continuing without audio)\n";
     }
 
-    std::deque<Banner> channels = scan_channels(channel_dir, font_archive);
+    std::deque<Banner> channels = cli_files.empty() ? scan_channels(channel_dir, font_archive) : std::deque<Banner>{};
 
     wb::Rect icon_crop = GetCrop(g_icon_points);
     wb::Rect banner_crop = GetCrop(g_banner_points);
@@ -882,7 +882,7 @@ int main(int argc, char** argv) {
 
             if (auto_launch_first && !channels.empty()) {
                 auto_launch_first = false;
-                launch_banner(0);
+                launch_banner(static_cast<int>(channels.size()) - 1);
             }
         }
 
