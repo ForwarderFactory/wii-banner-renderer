@@ -448,6 +448,7 @@ int hovered_index = -1;
 int main(int argc, char** argv) {
     std::filesystem::path channel_dir{"."};
     std::filesystem::path font_archive{};
+    std::vector<std::string> cli_files;
     bool draw_all_icons = false;
 
     if (std::getenv("WBP_DEBUG")) {
@@ -457,12 +458,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "-a" || std::string_view(argv[i]) == "--draw-all-icons") {
             draw_all_icons = true;
+        } else if (std::string_view(argv[i]) == "-log" || std::string_view(argv[i]) == "--log") {
+            print_logs = true;
+        } else if (std::filesystem::is_regular_file(argv[i])) {
+            cli_files.emplace_back(argv[i]);
         } else if (channel_dir.empty()) {
             channel_dir = argv[i];
         } else if (font_archive.empty()) {
             font_archive = argv[i];
-        } else if (std::string_view(argv[i]) == "-log" || std::string_view(argv[i]) == "--log") {
-            print_logs = true;
         }
     }
 
@@ -526,6 +529,11 @@ int main(int argc, char** argv) {
     std::thread renderer_thread(render_worker, std::ref(queue));
 
     PendingAdds pending_adds;
+    bool auto_launch_first = !cli_files.empty();
+    if (!cli_files.empty()) {
+        std::lock_guard<std::mutex> lk(pending_adds.mtx);
+        pending_adds.paths.insert(pending_adds.paths.end(), cli_files.begin(), cli_files.end());
+    }
 
     int scroll_y = 0;
     int selected_index = 0;
@@ -870,6 +878,11 @@ int main(int argc, char** argv) {
 
                 if (try_load_channel(std::filesystem::path(p), font_archive, ch))
                     channels.push_back(std::move(ch));
+            }
+
+            if (auto_launch_first && !channels.empty()) {
+                auto_launch_first = false;
+                launch_banner(0);
             }
         }
 

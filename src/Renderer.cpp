@@ -255,87 +255,43 @@ namespace wb {
     }
 
 #elifdef GL_LINUX
-    EGLDisplay CreateEGLDisplay()
-    {
-        PFNEGLQUERYDEVICESEXTPROC eglQueryDevicesEXT =
-            (PFNEGLQUERYDEVICESEXTPROC)
-            eglGetProcAddress("eglQueryDevicesEXT");
-
-        PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplayEXT =
-            (PFNEGLGETPLATFORMDISPLAYEXTPROC)
-            eglGetProcAddress("eglGetPlatformDisplayEXT");
-
-        if (eglQueryDevicesEXT && eglGetPlatformDisplayEXT)
-        {
-            EGLDeviceEXT devices[8];
-            EGLint numDevices = 0;
-
-            if (eglQueryDevicesEXT(8, devices, &numDevices) &&
-                numDevices > 0)
-            {
-                return eglGetPlatformDisplayEXT(
-                    EGL_PLATFORM_DEVICE_EXT,
-                    devices[0],
-                    nullptr
-                );
-            }
-        }
-
-        return eglGetPlatformDisplay(
-            EGL_PLATFORM_SURFACELESS_MESA,
-            EGL_DEFAULT_DISPLAY,
-            nullptr
-        );
-    }
+#include <X11/Xlib.h>
+#include <GL/glx.h>
     void Renderer::CreateContext()
     {
-        EGLDisplay display = CreateEGLDisplay();
+        Display *display = XOpenDisplay(nullptr);
+        if (!display)
+            throw std::runtime_error("XOpenDisplay failed");
 
-        if (display == EGL_NO_DISPLAY)
-            throw std::runtime_error("eglGetDisplay failed");
-
-        if (!eglInitialize(display, nullptr, nullptr))
-            throw std::runtime_error("eglInitialize failed");
-
-        EGLint configAttribs[] = {
-            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_DEPTH_SIZE, 24,
-            EGL_STENCIL_SIZE, 8,
-            EGL_NONE
+        int attribs[] = {
+            GLX_RGBA,
+            GLX_RED_SIZE, 8,
+            GLX_GREEN_SIZE, 8,
+            GLX_BLUE_SIZE, 8,
+            GLX_ALPHA_SIZE, 8,
+            GLX_DEPTH_SIZE, 24,
+            GLX_STENCIL_SIZE, 8,
+            None
         };
 
-        EGLConfig config;
-        EGLint numConfigs;
-        if (!eglChooseConfig(display, configAttribs, &config, 1, &numConfigs))
-            throw std::runtime_error("eglChooseConfig failed");
+        XVisualInfo *vi = glXChooseVisual(display, DefaultScreen(display), attribs);
+        if (!vi)
+            throw std::runtime_error("glXChooseVisual failed");
 
-        if (!eglBindAPI(EGL_OPENGL_API))
-            throw std::runtime_error("eglBindAPI failed");
+        GLXContext context = glXCreateContext(display, vi, nullptr, GL_TRUE);
+        if (!context)
+            throw std::runtime_error("glXCreateContext failed");
 
-        EGLint pbufferAttribs[] = {
-            EGL_WIDTH, m_width,
-            EGL_HEIGHT, m_height,
-            EGL_NONE,
-        };
+        Pixmap pmap = XCreatePixmap(display, DefaultRootWindow(display), m_width, m_height, vi->depth);
+        GLXPixmap glxPmap = glXCreateGLXPixmap(display, vi, pmap);
+        XFree(vi);
 
-        EGLSurface surface = eglCreatePbufferSurface(display, config, pbufferAttribs);
-        if (surface == EGL_NO_SURFACE)
-            throw std::runtime_error("eglCreatePbufferSurface failed");
+        if (!glXMakeCurrent(display, glxPmap, context))
+            throw std::runtime_error("glXMakeCurrent failed");
 
-        EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, nullptr);
-        if (context == EGL_NO_CONTEXT)
-            throw std::runtime_error("eglCreateContext failed");
-
-        if (!eglMakeCurrent(display, surface, surface, context))
-            throw std::runtime_error("eglMakeCurrent failed");
-
-        m_display = display;
-        m_surface = surface;
-        m_context = context;
+        m_display = (void*)display;
+        m_surface = (void*)(uintptr_t)glxPmap;
+        m_context = (void*)context;
     }
 
     void Renderer::DestroyContext()
@@ -343,11 +299,16 @@ namespace wb {
         if (!m_context)
             return;
 
-        eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        Display *display = (Display*)m_display;
+        GLXPixmap glxPmap = (GLXPixmap)(uintptr_t)m_surface;
+        GLXContext context = (GLXContext)m_context;
 
-        eglDestroyContext(m_display, (EGLContext)m_context);
-        eglDestroySurface(m_display, (EGLSurface)m_surface);
-        eglTerminate(m_display);
+        glXMakeCurrent(display, None, nullptr);
+        glXDestroyContext(display, context);
+        if (glxPmap)
+            glXDestroyGLXPixmap(display, glxPmap);
+        if (display)
+            XCloseDisplay(display);
 
         m_context = nullptr;
         m_surface = nullptr;
