@@ -95,16 +95,20 @@ if (WIN32)
 
 elseif (UNIX AND NOT APPLE)
     find_library(EGL_LIBRARY NAMES EGL REQUIRED)
-    find_library(X11_LIBRARY NAMES X11 REQUIRED)
+    find_library(X11_LIBRARY NAMES X11)
     find_package(GLEW REQUIRED)
 
     target_link_libraries(wb
             PRIVATE
             OpenGL::GL
             ${EGL_LIBRARY}
-            ${X11_LIBRARY}
             GLEW::GLEW
     )
+
+    if (X11_LIBRARY)
+        target_link_libraries(wb PRIVATE ${X11_LIBRARY})
+        target_compile_definitions(wb PRIVATE WB_HAVE_X11)
+    endif()
 
 elseif (APPLE)
     find_package(GLEW REQUIRED)
