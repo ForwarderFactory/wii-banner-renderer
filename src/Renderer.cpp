@@ -48,6 +48,11 @@ distribution.
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#ifdef WB_HAVE_X11
+#include <X11/Xlib.h>
+#include <GL/glx.h>
+#endif
+#include <cstdlib>
 #endif
 
 #include <algorithm>
@@ -255,7 +260,7 @@ namespace wb {
     }
 
 #elifdef GL_LINUX
-    EGLDisplay CreateEGLDisplay()
+    static EGLDisplay CreateEGLDisplay()
     {
         PFNEGLQUERYDEVICESEXTPROC eglQueryDevicesEXT =
             (PFNEGLQUERYDEVICESEXTPROC)
@@ -287,8 +292,51 @@ namespace wb {
             nullptr
         );
     }
+
     void Renderer::CreateContext()
     {
+#ifdef WB_HAVE_X11
+        const char* envDisplay = std::getenv("DISPLAY");
+        if (envDisplay && envDisplay[0] != '\0')
+        {
+            Display *display = XOpenDisplay(nullptr);
+            if (!display)
+                throw std::runtime_error("XOpenDisplay failed");
+
+            int attribs[] = {
+                GLX_RGBA,
+                GLX_RED_SIZE, 8,
+                GLX_GREEN_SIZE, 8,
+                GLX_BLUE_SIZE, 8,
+                GLX_ALPHA_SIZE, 8,
+                GLX_DEPTH_SIZE, 24,
+                GLX_STENCIL_SIZE, 8,
+                None
+            };
+
+            XVisualInfo *vi = glXChooseVisual(display, DefaultScreen(display), attribs);
+            if (!vi)
+                throw std::runtime_error("glXChooseVisual failed");
+
+            GLXContext context = glXCreateContext(display, vi, nullptr, GL_TRUE);
+            if (!context)
+                throw std::runtime_error("glXCreateContext failed");
+
+            Pixmap pmap = XCreatePixmap(display, DefaultRootWindow(display), m_width, m_height, vi->depth);
+            GLXPixmap glxPmap = glXCreateGLXPixmap(display, vi, pmap);
+            XFree(vi);
+
+            if (!glXMakeCurrent(display, glxPmap, context))
+                throw std::runtime_error("glXMakeCurrent failed");
+
+            m_display = (void*)display;
+            m_surface = (void*)(uintptr_t)glxPmap;
+            m_context = (void*)context;
+            m_usingGlx = true;
+            return;
+        }
+#endif
+
         EGLDisplay display = CreateEGLDisplay();
 
         if (display == EGL_NO_DISPLAY)
@@ -336,12 +384,35 @@ namespace wb {
         m_display = display;
         m_surface = surface;
         m_context = context;
+        m_usingGlx = false;
     }
 
     void Renderer::DestroyContext()
     {
         if (!m_context)
             return;
+
+#ifdef WB_HAVE_X11
+        if (m_usingGlx)
+        {
+            Display *display = (Display*)m_display;
+            GLXPixmap glxPmap = (GLXPixmap)(uintptr_t)m_surface;
+            GLXContext context = (GLXContext)m_context;
+
+            glXMakeCurrent(display, None, nullptr);
+            glXDestroyContext(display, context);
+            if (glxPmap)
+                glXDestroyGLXPixmap(display, glxPmap);
+            if (display)
+                XCloseDisplay(display);
+
+            m_context = nullptr;
+            m_surface = nullptr;
+            m_display = nullptr;
+            m_usingGlx = false;
+            return;
+        }
+#endif
 
         eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
@@ -369,6 +440,13 @@ namespace wb {
 #elifdef GL_LINUX
     void Renderer::MakeCurrent()
     {
+#ifdef WB_HAVE_X11
+        if (m_usingGlx)
+        {
+            glXMakeCurrent((Display*)m_display, (GLXPixmap)(uintptr_t)m_surface, (GLXContext)m_context);
+            return;
+        }
+#endif
         eglMakeCurrent(m_display, m_surface, m_surface, m_context);
     }
 #endif

@@ -118,6 +118,7 @@ namespace wb {
         void* m_display = nullptr;
         void* m_surface = nullptr;
         void* m_context = nullptr;
+        bool m_usingGlx = false;
 
 #if defined(WIN32) || defined(_WIN32) || defined(__WIN32) && !defined(__CYGWIN__)
         HWND m_hwnd = nullptr;
