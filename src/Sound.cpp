@@ -665,6 +665,27 @@ void Sound::WriteWAVLooped(const std::string& path, double seconds)
     WritePCMAsWAV(path, output, channels, sampleRate);
 }
 
+void Sound::ReadLooped(uint64_t start_frame, int16_t* out, size_t frames) const
+{
+	if (channels == 0)
+		return;
+
+	const uint64_t total = samples.size() / channels;
+	const bool looping = has_loop && loop_start < total;
+
+	for (size_t i = 0; i < frames; ++i, out += channels) {
+		uint64_t frame = start_frame + i;
+
+		if (looping && frame >= total)
+			frame = loop_start + (frame - loop_start) % (total - loop_start);
+
+		if (frame < total)
+			std::copy_n(samples.data() + frame * channels, channels, out);
+		else
+			std::fill_n(out, channels, int16_t{0});
+	}
+}
+
 double Sound::GetDurationSeconds() const {
 	if (sampleRate == 0) throw std::runtime_error("sample rate is zero");
 	if (channels == 0) throw std::runtime_error("channels is zero");

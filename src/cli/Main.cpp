@@ -39,6 +39,10 @@ distribution.
 #include <algorithm>
 #include <array>
 #include <sstream>
+#include <chrono>
+#include <csignal>
+#include <thread>
+#include <vector>
 
 #include "../../include/libwb/Banner.h"
 #include "../../include/libwb/Renderer.h"
@@ -61,6 +65,8 @@ struct Settings {
 	bool logging = false; // enable logging?
 	bool sound_only = false; // sound only
 	std::filesystem::path font_archive; // app archives from shared1/
+	bool hls = false; // live HLS output, runs until interrupted
+	VideoEncoder::HlsOptions hls_options;
 
 	void print_settings() const {
 		std::cout << "Settings:\n";
@@ -77,6 +83,11 @@ struct Settings {
 		std::cout << "Logging: " << logging << "\n";
 		std::cout << "Font archive: "
 			<< (font_archive.empty() ? "auto" : font_archive.string()) << "\n";
+		std::cout << "HLS: " << hls << "\n";
+		if (hls) {
+			std::cout << "HLS segment length: " << hls_options.segment_seconds << " sec\n";
+			std::cout << "HLS list size: " << (hls_options.list_size == 0 ? "all" : std::to_string(hls_options.list_size)) << "\n";
+		}
 	}
 };
 
@@ -151,6 +162,109 @@ void print_logs(wb::Logger& logger) {
 	logger.clear();
 }
 
+static volatile std::sig_atomic_t stop_requested = 0;
+
+static void request_stop(int signal) {
+	stop_requested = 1;
+	std::signal(signal, SIG_DFL);
+}
+
+static void install_stop_handlers() {
+	std::signal(SIGINT, request_stop);
+	std::signal(SIGTERM, request_stop);
+
+#ifdef SIGHUP
+	std::signal(SIGHUP, request_stop);
+#endif
+#ifdef SIGBREAK
+	std::signal(SIGBREAK, request_stop);
+#endif
+}
+
+static void stream_hls(const std::string& playlist, const Canvas& canvas, const Settings& settings,
+		wb::Renderer& renderer, wb::Banner& banner, wb::Layout& layout) {
+	using clock = std::chrono::steady_clock;
+
+	wb::Sound* sound = settings.no_audio ? nullptr : banner.GetSound();
+
+	int sample_rate = 0;
+	int channels = 0;
+
+	if (sound) {
+		if (sound->GetSampleRate() == 0 || sound->GetChannels() == 0 || sound->GetDurationSeconds() <= 0) {
+			throw std::runtime_error("No usable PCM audio in this banner, try -m");
+		}
+
+		sample_rate = static_cast<int>(sound->GetSampleRate());
+		channels = sound->GetChannels();
+	}
+
+	std::filesystem::remove(playlist);
+
+	VideoEncoder encoder(playlist, canvas.crop.width, canvas.crop.height, settings.fps,
+			settings.hls_options, sample_rate, channels);
+
+	const uint64_t frame_limit = settings.maximum_length >= 0
+		? static_cast<uint64_t>(settings.maximum_length) * settings.fps : UINT64_MAX;
+
+	const double lead = 3.0 * settings.hls_options.segment_seconds;
+
+	std::vector<int16_t> pcm;
+	uint64_t audio_frames = 0;
+	bool warned_slow = false;
+
+	install_stop_handlers();
+
+	std::cout << "Streaming to " << playlist << ", press Ctrl-C to stop\n" << std::flush;
+
+	const auto start = clock::now();
+
+	for (uint64_t i = 0; !stop_requested && i < frame_limit; i++) {
+		renderer.BeginFrame();
+		layout.Render(1.0f, 0xff, true);
+		renderer.EndFrame();
+
+		if (settings.save_frames && i <= static_cast<uint64_t>(std::max(settings.frames_to_save, 0)) && settings.frames_to_save) {
+			char filename[64];
+			snprintf(filename, sizeof(filename), "output-%04d.png", static_cast<int>(i));
+			renderer.SavePNG(filename, canvas.width, canvas.height);
+		}
+
+		encoder.writeVideoFrame(renderer.GetFrameData(canvas.crop).data());
+
+		if (sound) {
+			const uint64_t target = (i + 1) * sample_rate / settings.fps;
+			const size_t count = target - audio_frames;
+
+			pcm.resize(count * channels);
+			sound->ReadLooped(audio_frames, pcm.data(), count);
+			encoder.writeAudioSamples(pcm.data(), static_cast<int>(count));
+
+			audio_frames = target;
+		}
+
+		layout.AdvanceFrame();
+
+		if (i % (settings.fps * 10) == 0) {
+			if (settings.logging)
+				print_logs(banner.GetLogger());
+			else
+				banner.GetLogger().clear();
+		}
+
+		const double rendered = static_cast<double>(i + 1) / settings.fps;
+		const double elapsed = std::chrono::duration<double>(clock::now() - start).count();
+
+		if (rendered - elapsed > lead) {
+			std::this_thread::sleep_for(std::chrono::duration<double>(rendered - elapsed - lead));
+		} else if (elapsed - rendered > lead && !warned_slow) {
+			warned_slow = true;
+		}
+	}
+
+	encoder.finish();
+}
+
 int process(const Render& input_opening, Settings settings = {}) {
 	std::filesystem::path opening = input_opening.input;
 
@@ -201,7 +315,9 @@ int process(const Render& input_opening, Settings settings = {}) {
 			base_filename = base_filename.substr(0, ext);
 		}
 
-		if (settings.webm)
+		if (settings.hls)
+			base_filename += ".m3u8";
+		else if (settings.webm)
 			base_filename += ".webm";
 		else
 			base_filename += ".mp4";
@@ -266,6 +382,23 @@ int process(const Render& input_opening, Settings settings = {}) {
 			throw std::runtime_error{"GetSound() failed"};
 		}
 	}
+	if (settings.hls) {
+		stream_hls(base_filename, canvas, settings, renderer, banner, *layout);
+
+		if (settings.logging)
+			print_logs(banner.GetLogger());
+
+		banner.UnloadBanner();
+
+		if (std::filesystem::is_directory(extraction_dir)) {
+			std::filesystem::remove_all(extraction_dir);
+		}
+
+		std::cout << "Processed " << input_opening.input << "\n";
+
+		return EXIT_SUCCESS;
+	}
+
 	double runtime{};
 
 	if (!settings.no_audio) {
@@ -365,6 +498,9 @@ int main(int argc, char** argv) {
 		std::cout << "-font/--font-archive <path>:        Wii shared font archive containing wbf1.brfna and wbf2.brfna.\n";
     	std::cout << "-webm/--webm:                       Output in .webm format (VP9)\n";
     	std::cout << "-log/--log:                         Enable logging for debugging\n";
+    	std::cout << "-hls/--hls:                         Live HLS stream (.m3u8), renders until Ctrl-C. -max still applies.\n";
+    	std::cout << "-hls-time/--hls-time <int>:         HLS segment length in seconds. Default is 2.\n";
+    	std::cout << "-hls-list/--hls-list-size <int>:    Segments kept in the playlist. Default is 6, 0 keeps everything.\n";
     	std::cout << "\n";
     	std::cout << "Files are output in the working directory and bear the name of the input file (with a different file extension) by default.\n";
     	std::cout << "You can pass in -o <path> after the input file to specify an output path.\n";
@@ -413,6 +549,33 @@ int main(int argc, char** argv) {
 			settings.icon = true;
 		} else if (arg == "-webm" || arg == "--webm") {
 			settings.webm = true;
+		} else if (arg == "-hls" || arg == "--hls") {
+			settings.hls = true;
+		} else if (arg == "-hls-time" || arg == "--hls-time"
+				|| arg == "-hls-list" || arg == "--hls-list-size") {
+			const bool is_time = arg == "-hls-time" || arg == "--hls-time";
+			const int lowest = is_time ? 1 : 0;
+			int value = -1;
+
+			if (i + 1 < argc) {
+				const std::string text = argv[++i];
+
+				try {
+					size_t pos = 0;
+					value = std::stoi(text, &pos);
+					if (pos != text.size())
+						value = -1;
+				} catch (const std::exception&) {
+					value = -1;
+				}
+			}
+
+			if (value < lowest) {
+				std::cerr << arg << " requires an integer of at least " << lowest << "\n";
+				return EXIT_FAILURE;
+			}
+
+			(is_time ? settings.hls_options.segment_seconds : settings.hls_options.list_size) = value;
 		} else if (arg == "-font" || arg == "--font-archive") {
 			if (i + 1 >= argc) {
 				std::cerr << arg << " requires a path\n";
@@ -549,6 +712,25 @@ int main(int argc, char** argv) {
 	if (openings.empty()) {
 		std::cerr << "No files specified.\n";
 		return EXIT_FAILURE;
+	}
+
+	if (settings.hls) {
+		if (settings.webm || settings.sound_only) {
+			std::cerr << "-hls cannot be combined with -webm or -so\n";
+			return EXIT_FAILURE;
+		}
+		if (openings.size() > 1) {
+			std::cerr << "-hls streams a single input file\n";
+			return EXIT_FAILURE;
+		}
+		if (!openings[0].output.empty() && openings[0].output.extension() != ".m3u8") {
+			std::cerr << "-hls output path must end in .m3u8\n";
+			return EXIT_FAILURE;
+		}
+		if (settings.fps <= 0) {
+			std::cerr << "-fps must be positive\n";
+			return EXIT_FAILURE;
+		}
 	}
 
 	if (settings.logging)

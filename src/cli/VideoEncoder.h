@@ -41,7 +41,13 @@ class VideoEncoder {
 public:
 	enum class OutputFormat {
 		MP4,
-		WEBM
+		WEBM,
+		HLS
+	};
+
+	struct HlsOptions {
+		int segment_seconds = 2;
+		int list_size = 6;
 	};
 
 	VideoEncoder(
@@ -52,10 +58,21 @@ public:
 		const std::string& audio_path = "",
 		OutputFormat format = OutputFormat::MP4
 	);
+
+	VideoEncoder(
+		const std::string& playlist_path,
+		int width,
+		int height,
+		int fps,
+		const HlsOptions& hls,
+		int audio_sample_rate,
+		int audio_channels
+	);
 	
 	~VideoEncoder();
 
 	void writeVideoFrame(const uint8_t* rgba_data);
+	void writeAudioSamples(const int16_t* samples, int frames);
 	void finish();
 
 private:
@@ -89,6 +106,10 @@ private:
 	
 	void initVideoEncoder(OutputFormat format);
 	void initAudioEncoder(const std::string& audio_path);
+	void initAudioCodec(const AVChannelLayout& layout, int sample_rate, AVSampleFormat sample_fmt);
+	void convertAndEncodeAudio(const uint8_t** input, int frames);
+	void encodeAudioFifo(bool flush);
+	void flushAudio();
 	void writeAudioFramesFromFile();
 	void encodeAndWriteVideoFrame() const;
 	void encodeAndWriteAudioFrame() const;

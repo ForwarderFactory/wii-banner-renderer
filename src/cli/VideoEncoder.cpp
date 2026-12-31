@@ -65,6 +65,73 @@ VideoEncoder::VideoEncoder(
 	}
 }
 
+VideoEncoder::VideoEncoder(
+	const std::string& playlist_path,
+	int width,
+	int height,
+	int fps,
+	const HlsOptions& hls,
+	int audio_sample_rate,
+	int audio_channels
+)
+	: width(width), height(height), fps(fps) {
+
+	AVDictionary* options = nullptr;
+
+	try {
+		avformat_alloc_output_context2(&format_ctx, nullptr, "hls", playlist_path.c_str());
+		if (!format_ctx) {
+			throw std::runtime_error("Could not create HLS output context");
+		}
+
+		av_log_set_level(AV_LOG_QUIET);
+
+		initVideoEncoder(OutputFormat::HLS);
+
+		if (audio_sample_rate > 0 && audio_channels > 0) {
+			audio_stream = avformat_new_stream(format_ctx, nullptr);
+			if (!audio_stream) {
+				throw std::runtime_error("Could not create audio stream");
+			}
+
+			AVChannelLayout layout{};
+			av_channel_layout_default(&layout, audio_channels);
+			initAudioCodec(layout, audio_sample_rate, AV_SAMPLE_FMT_S16);
+		}
+
+		const std::filesystem::path playlist(playlist_path);
+		std::string prefix = (playlist.parent_path() / playlist.stem()).string();
+
+		for (size_t pos = 0; (pos = prefix.find('%', pos)) != std::string::npos; pos += 2) {
+			prefix.insert(pos, 1, '%');
+		}
+
+		std::string flags = "independent_segments+temp_file";
+
+		av_dict_set_int(&options, "hls_time", hls.segment_seconds, 0);
+		av_dict_set_int(&options, "hls_list_size", hls.list_size, 0);
+		av_dict_set(&options, "hls_segment_filename", (prefix + "-%05d.ts").c_str(), 0);
+
+		if (hls.list_size > 0) {
+			flags += "+delete_segments";
+		} else {
+			av_dict_set(&options, "hls_playlist_type", "event", 0);
+		}
+
+		av_dict_set(&options, "hls_flags", flags.c_str(), 0);
+
+		if (avformat_write_header(format_ctx, &options) < 0) {
+			throw std::runtime_error("Error writing HLS header: " + playlist_path);
+		}
+
+		av_dict_free(&options);
+	} catch (const std::exception&) {
+		av_dict_free(&options);
+		cleanup();
+		throw;
+	}
+}
+
 void VideoEncoder::initVideoEncoder(OutputFormat format) {
 	const AVCodec* codec = nullptr;
 	const char* codec_name = nullptr;
@@ -105,6 +172,11 @@ void VideoEncoder::initVideoEncoder(OutputFormat format) {
 		video_codec_ctx->profile = AV_PROFILE_H264_BASELINE;
 		video_codec_ctx->level = 42;
 		video_codec_ctx->gop_size = fps;
+	}
+
+	if (format == OutputFormat::HLS) {
+		av_opt_set(video_codec_ctx->priv_data, "preset", "veryfast", 0);
+		av_opt_set(video_codec_ctx->priv_data, "sc_threshold", "0", 0);
 	}
 
 	if (avcodec_open2(video_codec_ctx, codec, nullptr) < 0) {
@@ -168,128 +240,106 @@ void VideoEncoder::writeAudioFramesFromFile() {
 		}
 
 		while (avcodec_receive_frame(audio_codec_ctx, frame) >= 0) {
-			av_frame_unref(resampled_frame);
-			av_channel_layout_copy(&resampled_frame->ch_layout, &audio_encoder_ctx->ch_layout);
-			resampled_frame->sample_rate = audio_encoder_ctx->sample_rate;
-			resampled_frame->format      = audio_encoder_ctx->sample_fmt;
-			resampled_frame->nb_samples  = frame->nb_samples;
-
-			if (av_frame_get_buffer(resampled_frame, 0) < 0) {
-				throw std::runtime_error("Failed to allocate resampled frame data buffers");
-			}
-
-			const int64_t delay =
-				swr_get_delay(swr_ctx, audio_codec_ctx->sample_rate);
-
-			const int output_samples = static_cast<int>(
-				av_rescale_rnd(
-					delay + frame->nb_samples,
-					audio_encoder_ctx->sample_rate,
-					audio_codec_ctx->sample_rate,
-					AV_ROUND_UP
-				)
-			);
-
-			av_frame_unref(resampled_frame);
-
-			av_channel_layout_copy(
-				&resampled_frame->ch_layout,
-				&audio_encoder_ctx->ch_layout
-			);
-
-			resampled_frame->sample_rate = audio_encoder_ctx->sample_rate;
-			resampled_frame->format = audio_encoder_ctx->sample_fmt;
-			resampled_frame->nb_samples = output_samples;
-
-			if (av_frame_get_buffer(resampled_frame, 0) < 0) {
-				throw std::runtime_error(
-					"Failed to allocate resampled frame data buffers"
-				);
-			}
-
-			const int converted = swr_convert(
-				swr_ctx,
-				resampled_frame->data,
-				output_samples,
-				(const uint8_t**)frame->data,
-				frame->nb_samples
-			);
-
-			if (converted < 0) {
-				throw std::runtime_error("Error processing audio resampling");
-			}
-
-			if (converted > 0) {
-				if (av_audio_fifo_write(
-						audio_fifo,
-						reinterpret_cast<void **>(resampled_frame->data),
-						converted
-					) < converted)
-				{
-					throw std::runtime_error("Failed to write samples to FIFO queue");
-				}
-			}
-
-			int frame_size = audio_encoder_ctx->frame_size;
-			while (av_audio_fifo_size(audio_fifo) >= frame_size) {
-				AVFrame* enc_frame = av_frame_alloc();
-				av_channel_layout_copy(&enc_frame->ch_layout, &audio_encoder_ctx->ch_layout);
-				enc_frame->sample_rate = audio_encoder_ctx->sample_rate;
-				enc_frame->format      = audio_encoder_ctx->sample_fmt;
-				enc_frame->nb_samples  = frame_size;
-
-				if (av_frame_get_buffer(enc_frame, 0) < 0) {
-					throw std::runtime_error("Failed to allocate encoder frame buffer");
-				}
-
-				if (av_audio_fifo_read(audio_fifo, reinterpret_cast<void **>(enc_frame->data), frame_size) < frame_size) {
-					throw std::runtime_error("Failed to read samples from FIFO queue");
-				}
-
-				enc_frame->pts = audio_pts;
-				audio_pts += frame_size;
-
-				if (avcodec_send_frame(audio_encoder_ctx, enc_frame) < 0) {
-					throw std::runtime_error("Error sending audio frame to encoder");
-				}
-
-				encodeAndWriteAudioFrame();
-				av_frame_free(&enc_frame);
-			}
-
+			convertAndEncodeAudio(const_cast<const uint8_t**>(frame->data), frame->nb_samples);
 			av_frame_unref(frame);
 		}
 		av_packet_unref(pkt);
 	}
 
-	int remaining_samples = av_audio_fifo_size(audio_fifo);
-	if (remaining_samples > 0) {
+	av_frame_free(&frame);
+	av_packet_free(&pkt);
+
+	flushAudio();
+}
+
+void VideoEncoder::convertAndEncodeAudio(const uint8_t** input, int frames) {
+	const int output_samples = swr_get_out_samples(swr_ctx, frames);
+	if (output_samples <= 0) {
+		return;
+	}
+
+	av_frame_unref(resampled_frame);
+	av_channel_layout_copy(&resampled_frame->ch_layout, &audio_encoder_ctx->ch_layout);
+	resampled_frame->sample_rate = audio_encoder_ctx->sample_rate;
+	resampled_frame->format = audio_encoder_ctx->sample_fmt;
+	resampled_frame->nb_samples = output_samples;
+
+	if (av_frame_get_buffer(resampled_frame, 0) < 0) {
+		throw std::runtime_error("Failed to allocate resampled frame data buffers");
+	}
+
+	const int converted = swr_convert(swr_ctx, resampled_frame->data, output_samples, input, frames);
+	if (converted < 0) {
+		throw std::runtime_error("Error processing audio resampling");
+	}
+
+	if (converted > 0 && av_audio_fifo_write(
+			audio_fifo, reinterpret_cast<void **>(resampled_frame->data), converted) < converted) {
+		throw std::runtime_error("Failed to write samples to FIFO queue");
+	}
+
+	encodeAudioFifo(false);
+}
+
+void VideoEncoder::encodeAudioFifo(bool flush) {
+	const int frame_size = audio_encoder_ctx->frame_size;
+
+	while (av_audio_fifo_size(audio_fifo) >= (flush ? 1 : frame_size)) {
 		AVFrame* enc_frame = av_frame_alloc();
+		if (!enc_frame) {
+			throw std::runtime_error("Could not allocate audio frame");
+		}
+
 		av_channel_layout_copy(&enc_frame->ch_layout, &audio_encoder_ctx->ch_layout);
 		enc_frame->sample_rate = audio_encoder_ctx->sample_rate;
 		enc_frame->format      = audio_encoder_ctx->sample_fmt;
-		enc_frame->nb_samples  = audio_encoder_ctx->frame_size;
+		enc_frame->nb_samples  = frame_size;
 
-		av_frame_get_buffer(enc_frame, 0);
+		if (av_frame_get_buffer(enc_frame, 0) < 0) {
+			av_frame_free(&enc_frame);
+			throw std::runtime_error("Failed to allocate encoder frame buffer");
+		}
 
-		av_samples_set_silence(enc_frame->data, 0, enc_frame->nb_samples,
+		av_samples_set_silence(enc_frame->data, 0, frame_size,
 				   enc_frame->ch_layout.nb_channels, static_cast<enum AVSampleFormat>(enc_frame->format));
 
-		av_audio_fifo_read(audio_fifo, reinterpret_cast<void **>(enc_frame->data), remaining_samples);
+		if (av_audio_fifo_read(audio_fifo, reinterpret_cast<void **>(enc_frame->data), frame_size) <= 0) {
+			av_frame_free(&enc_frame);
+			throw std::runtime_error("Failed to read samples from FIFO queue");
+		}
 
 		enc_frame->pts = audio_pts;
-		audio_pts += enc_frame->nb_samples;
+		audio_pts += frame_size;
 
-		avcodec_send_frame(audio_encoder_ctx, enc_frame);
-		encodeAndWriteAudioFrame();
+		const int ret = avcodec_send_frame(audio_encoder_ctx, enc_frame);
 		av_frame_free(&enc_frame);
+
+		if (ret < 0) {
+			throw std::runtime_error("Error sending audio frame to encoder");
+		}
+
+		encodeAndWriteAudioFrame();
 	}
+}
+
+void VideoEncoder::flushAudio() {
+	convertAndEncodeAudio(nullptr, 0);
+	encodeAudioFifo(true);
 
 	avcodec_send_frame(audio_encoder_ctx, nullptr);
 	encodeAndWriteAudioFrame();
+}
 
-	av_frame_free(&frame);
-	av_packet_free(&pkt);
+void VideoEncoder::writeAudioSamples(const int16_t* samples, int frames) {
+	if (finished) {
+		throw std::runtime_error("VideoEncoder already finished");
+	}
+	if (!audio_encoder_ctx || frames <= 0) {
+		return;
+	}
+
+	const uint8_t* input[1] = { reinterpret_cast<const uint8_t*>(samples) };
+	convertAndEncodeAudio(input, frames);
 }
 
 void VideoEncoder::initAudioEncoder(const std::string& audio_path) {
@@ -340,6 +390,10 @@ void VideoEncoder::initAudioEncoder(const std::string& audio_path) {
 		throw std::runtime_error("Could not create audio stream");
 	}
 
+	initAudioCodec(audio_codec_ctx->ch_layout, audio_codec_ctx->sample_rate, audio_codec_ctx->sample_fmt);
+}
+
+void VideoEncoder::initAudioCodec(const AVChannelLayout& layout, int sample_rate, AVSampleFormat sample_fmt) {
 	const AVCodec* encoder = nullptr;
 	if (format_ctx->oformat->name) {
 		std::string format_name(format_ctx->oformat->name);
@@ -361,7 +415,7 @@ void VideoEncoder::initAudioEncoder(const std::string& audio_path) {
 
 	audio_enc_ctx->sample_rate = 48000;
 
-	int channels = audio_codec_ctx->ch_layout.nb_channels;
+	int channels = layout.nb_channels;
 	av_channel_layout_default(&audio_enc_ctx->ch_layout, channels);
 
 	audio_enc_ctx->time_base = AVRational{1, 48000};
@@ -396,9 +450,9 @@ void VideoEncoder::initAudioEncoder(const std::string& audio_path) {
 		throw std::runtime_error{"Could not allocate SwrContext"};
 	}
 
-	av_opt_set_chlayout(swr_ctx, "in_chlayout",     &audio_codec_ctx->ch_layout, 0);
-	av_opt_set_int(swr_ctx,      "in_sample_rate",   audio_codec_ctx->sample_rate, 0);
-	av_opt_set_sample_fmt(swr_ctx, "in_sample_fmt",  audio_codec_ctx->sample_fmt, 0);
+	av_opt_set_chlayout(swr_ctx, "in_chlayout",     &layout, 0);
+	av_opt_set_int(swr_ctx,      "in_sample_rate",   sample_rate, 0);
+	av_opt_set_sample_fmt(swr_ctx, "in_sample_fmt",  sample_fmt, 0);
 
 	av_opt_set_chlayout(swr_ctx, "out_chlayout",    &audio_encoder_ctx->ch_layout, 0);
 	av_opt_set_int(swr_ctx,      "out_sample_rate",  audio_encoder_ctx->sample_rate, 0);
@@ -478,6 +532,8 @@ void VideoEncoder::finish() {
 
 	if (audio_input_ctx) {
 		writeAudioFramesFromFile();
+	} else if (audio_encoder_ctx) {
+		flushAudio();
 	}
 
 	if (av_write_trailer(format_ctx) < 0) {
@@ -533,6 +589,7 @@ void VideoEncoder::cleanup() {
 
     if (video_codec_ctx) { avcodec_free_context(&video_codec_ctx); }
     if (audio_codec_ctx) { avcodec_free_context(&audio_codec_ctx); audio_codec_ctx = nullptr; }
+    if (audio_encoder_ctx) { avcodec_free_context(&audio_encoder_ctx); }
 
     if (format_ctx) {
         if (!(format_ctx->oformat->flags & AVFMT_NOFILE)) {

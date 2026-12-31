@@ -64,6 +64,11 @@ public:
 	void WriteWAV(const std::string& path);
 	void WriteWAVLooped(const std::string& path, double seconds);
 	[[nodiscard]] double GetDurationSeconds() const;
+
+	[[nodiscard]] uint32_t GetSampleRate() const { return sampleRate; }
+	[[nodiscard]] uint16_t GetChannels() const { return channels; }
+
+	void ReadLooped(uint64_t start_frame, int16_t* out, size_t frames) const;
 };
 
 }
